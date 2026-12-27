@@ -4,7 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CS2 ValuEyes</title>
-    <style>
+<!-- ECharts K 线图 -->
+<script src="https://cdn.jsdelivr.net/npm/echarts@5.5.0/dist/echarts.min.js"></script>
+<style>
         *{margin:0;padding:0;box-sizing:border-box}
         body{font-family:'Microsoft YaHei','PingFang SC',sans-serif;background:#f0f4f8;color:#2c3e50;padding:20px}
         .container{max-width:900px;margin:0 auto}
@@ -101,6 +103,9 @@
         @media(max-width: 1100px) {
             .deco-left, .deco-right { display: none; }
         }
+        .search-wrap{position:relative}
+        .search-results{position:absolute;left:0;right:0;top:100%;z-index:100}
+        .chart-container{background:#fff;border-radius:8px;padding:8px;margin:12px 0;border:1px solid #e2eaf3;height:450px}
     </style>
 </head>
 <body>
@@ -108,7 +113,7 @@
 <img class="deco-right" src="/img/zywoo.jpg" alt="" loading="lazy" aria-hidden="true">
 <div class="container">
     <h1>👁️ CS2 ValuEyes</h1>
-    <p class="subtitle">不只是价格，帮你判断值不值 · AI估值 · 挂刀计算 · 走势分析</p>
+    <p class="subtitle">不只是价格，帮你判断值不值 · 价格查询 · 开箱回报率 · 挂刀计算 · K线走势 · ML预测</p>
 
     <div id="marketBar" style="background:#fff;border-radius:8px;padding:6px 12px;margin-bottom:10px;border:1px solid #e2eaf3;font-size:12px;color:#7799CC;display:flex;gap:14px;flex-wrap:wrap;align-items:center;min-height:28px;box-shadow:0 1px 4px rgba(119,153,204,.06);">
         <span id="marketInfo" style="color:#a0b4cc;">⏳ 加载大盘指数...</span>
@@ -119,15 +124,17 @@
         <button class="tab" onclick="switchTab('case',this);loadRoiList()">📦 开箱回报率</button>
         <button class="tab" onclick="switchTab('trend',this)">📈 价格走势</button>
         <button class="tab" onclick="switchTab('arb',this)">🔄 挂刀行情</button>
-        <button class="tab" onclick="switchTab('ai',this)">🤖 AI 分析</button>
+        <button class="tab" onclick="switchTab('mlpredict',this)">🧠 ML 预测</button>
     </div>
 
     <!-- TAB 1: 价格 -->
     <div class="tab-content active" id="tab-price">
         <div class="card">
             <h2>🔍 搜索饰品</h2>
-            <input type="text" id="searchInput" placeholder="输入中文名称" autocomplete="off">
-            <div id="searchResults"></div>
+            <div class="search-wrap">
+                <input type="text" id="searchInput" placeholder="输入中文名称（支持模糊搜索）" autocomplete="off">
+                <div id="searchResults" class="search-results"></div>
+            </div>
         </div>
         <div class="card">
             <h2>💰 实时价格 & 智能估值</h2>
@@ -158,23 +165,33 @@
         </div>
     </div>
 
-    <!-- TAB 3: 走势 -->
+    <!-- TAB 3: K线走势 -->
     <div class="tab-content" id="tab-trend">
         <div class="card">
-            <h2>📈 价格走势（Buff近90天）</h2>
+            <h2>📈 K线图（蜡烛图）· Buff价格走势</h2>
             <div class="mini-search">
-                <input type="text" id="trendSearch" placeholder="输入中文名称搜索" autocomplete="off">
-                <div id="trendSearchResults" style="width:100%;"></div>
+                <div class="search-wrap" style="width:100%;">
+                    <input type="text" id="trendSearch" placeholder="输入中文名称搜索（支持模糊搜索）" autocomplete="off">
+                    <div id="trendSearchResults" class="search-results"></div>
+                </div>
             </div>
             <div class="input-group">
                 <input type="number" id="trendId" value="21632">
-                <button onclick="queryTrend()">查看走势</button>
+                <select id="trendPeriod" style="flex:0.5;min-width:100px;">
+                    <option value="30">近30天</option>
+                    <option value="90" selected>近90天</option>
+                    <option value="180">近180天</option>
+                    <option value="365">近365天</option>
+                </select>
+                <button onclick="queryTrend()">查看K线图</button>
             </div>
             <div class="quick-btn" onclick="selectTrend(21632)">AK-47 新红浪潮</div>
             <div class="quick-btn" onclick="selectTrend(243)">AWP 巨龙传说</div>
             <div class="quick-btn" onclick="selectTrend(19653)">AK-47 传承</div>
             <div class="error" id="trendError"></div>
-            <div class="result" id="trendResult"></div>
+            <!-- K线图容器 -->
+            <div id="trendChart" class="chart-container"></div>
+            <div class="result" id="trendResult" style="margin-top:15px;"></div>
         </div>
     </div>
 
@@ -205,28 +222,30 @@
         </div>
     </div>
 
-    <!-- TAB 5: AI 分析 -->
-    <div class="tab-content" id="tab-ai">
+    <!-- TAB 7: ML 预测 -->
+    <div class="tab-content" id="tab-mlpredict">
         <div class="card">
-            <h2>🤖 AI 投资分析</h2>
+            <h2>🧠 ML 价格预测（机器学习 v1.0）</h2>
             <p style="color:#7799CC;font-size:13px;margin-bottom:10px;">
-                基于大盘指数 + 个品走势 + 流动性的多维度评分模型 |
-                <span style="font-size:11px;">得分≥70推荐 · 50-69观望 · 30-49谨慎 · <30不推荐</span>
+                基于 RandomForest 模型，从全量爬取数据中学习价格规律<br>
+                <span style="font-size:11px;">综合考虑价格、市场深度、存世量、同类对比等多维特征</span>
             </p>
             <div class="mini-search">
-                <input type="text" id="aiSearch" placeholder="输入中文名称搜索" autocomplete="off">
-                <div id="aiSearchResults" style="width:100%;"></div>
+                <div class="search-wrap" style="width:100%;">
+                    <input type="text" id="mlSearch" placeholder="输入中文名称搜索（支持模糊搜索）" autocomplete="off">
+                    <div id="mlSearchResults" class="search-results"></div>
+                </div>
             </div>
             <div class="input-group">
-                <input type="number" id="aiSkinId" value="21632">
-                <button onclick="queryAI()">AI 分析</button>
+                <input type="number" id="mlSkinId" value="21632">
+                <button onclick="queryMLPredict()">🧠 ML 预测</button>
             </div>
-            <div class="quick-btn" onclick="selectAI(21632)">AK-47 新红浪潮</div>
-            <div class="quick-btn" onclick="selectAI(243)">AWP 巨龙传说</div>
-            <div class="quick-btn" onclick="selectAI(19653)">AK-47 传承</div>
-            <div class="quick-btn" onclick="selectAI(19558)">格洛克 崩络克</div>
-            <div class="error" id="aiError"></div>
-            <div class="result" id="aiResult"></div>
+            <div class="quick-btn" onclick="selectML(21632)">AK-47 新红浪潮</div>
+            <div class="quick-btn" onclick="selectML(243)">AWP 巨龙传说</div>
+            <div class="quick-btn" onclick="selectML(19653)">AK-47 传承</div>
+            <div class="quick-btn" onclick="selectML(19558)">格洛克 崩络克</div>
+            <div class="error" id="mlError"></div>
+            <div class="result" id="mlResult"></div>
         </div>
     </div>
 </div>
@@ -237,6 +256,7 @@ function switchTab(id,btn){
     document.querySelectorAll('.tab').forEach(e=>e.classList.remove('active'));
     document.getElementById('tab-'+id).classList.add('active');
     btn.classList.add('active');
+    if(id==='trend'&&trendChart) setTimeout(()=>trendChart.resize(),100);
 }
 async function fetchJSON(url, timeout=15000){
     const ctrl=new AbortController();
@@ -253,25 +273,87 @@ async function fetchJSON(url, timeout=15000){
     }
 }
 
-let st=null;
+const _st={},_searchState={};
 function createSearch(inputId, resultId, onClick){
-    document.getElementById(inputId).addEventListener('input',()=>{
-        const q=document.getElementById(inputId).value.trim();
+    const input=document.getElementById(inputId);
+    const pageSize=10;
+    _searchState[inputId]={page:0,query:''};
+    async function fetchPage(inputId,resultId,onClick,page){
+        const st=_searchState[inputId];
+        if(!st.query){ document.getElementById(resultId).innerHTML=''; return; }
+        const d=await fetchJSON(`/search?q=${encodeURIComponent(st.query)}&page=${page}&page_size=${pageSize}`);
+        renderResults(inputId,resultId,onClick,d,page);
+    }
+    function renderResults(inputId,resultId,onClick,d,page){
         const c=document.getElementById(resultId);
+        if(!d||!d.数据||d.数据.length===0){
+            if(page===0) c.innerHTML='<div style="color:#a0b4cc;padding:8px;font-size:12px;border:1px solid #e2eaf3;border-radius:0 0 8px 8px;border-top:none;">无匹配</div>';
+            else{ _searchState[inputId].page=0; fetchPage(inputId,resultId,onClick,0); }
+            return;
+        }
+        const st=_searchState[inputId];
+        const tokens=st._tokens||[st.query];
+        let html='<div style="border:1px solid #d0dceb;border-radius:0 0 8px 8px;border-top:none;max-height:320px;overflow-y:auto;background:#fff;box-shadow:0 4px 12px rgba(0,0,0,0.08);">';
+        d.数据.forEach((i,idx)=>{
+            let name=i.名称;
+            tokens.forEach(t=>{
+                const idx2=name.toLowerCase().indexOf(t.toLowerCase());
+                if(idx2>=0){
+                    const orig=name.substr(idx2,t.length);
+                    name=name.replace(orig,`<b style="color:#2c3e50;background:#e8eff7;">${orig}</b>`);
+                }
+            });
+            html+=`<div class="search-item" style="${idx<d.数据.length-1?'border-bottom:1px solid #e2eaf3;':''}">
+                <span style="color:#7799CC;font-weight:bold;margin-right:6px;">#${i.ID}</span> ${name}</div>`;
+        });
+        // 分页控制
+        const totalPages=d.总页数||1;
+        if(totalPages>1){
+            html+=`<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 10px;border-top:1px solid #e2eaf3;background:#f8fafc;font-size:12px;">`;
+            if(page>0) html+=`<span style="cursor:pointer;color:#7799CC;font-weight:bold;" data-page="prev">← 上一页</span>`;
+            else html+=`<span style="color:#a0b4cc;"> </span>`;
+            html+=`<span style="color:#a0b4cc;">${page+1}/${totalPages}</span>`;
+            if(d.下一页>0) html+=`<span style="cursor:pointer;color:#7799CC;font-weight:bold;" data-page="next">下一页 →</span>`;
+            else html+=`<span style="color:#a0b4cc;"> </span>`;
+            html+=`</div>`;
+        }
+        html+='</div>';
+        c.innerHTML=html;
+        // 绑定点击事件
+        c.querySelectorAll('.search-item').forEach((el,idx)=>{
+            el.addEventListener('click',()=>{
+                const item=d.数据[idx];
+                onClick(item.ID,item.名称);
+                c.innerHTML='';
+            });
+        });
+        c.querySelectorAll('[data-page]').forEach(el=>{
+            el.addEventListener('click',()=>{
+                const np=el.dataset.page==='next'?page+1:page-1;
+                _searchState[inputId].page=np;
+                fetchPage(inputId,resultId,onClick,np);
+            });
+        });
+    }
+    input.addEventListener('input',()=>{
+        const q=input.value.trim();
+        const c=document.getElementById(resultId);
+        _searchState[inputId].query=q;
         if(q.length<1){ c.innerHTML=''; return; }
-        clearTimeout(st);
-        st=setTimeout(async ()=>{
-            const d=await fetchJSON('/search?q='+encodeURIComponent(q));
-            if(d&&d.数据){ c.innerHTML='';
-                d.数据.slice(0,10).forEach(i=>{
-                    const div=document.createElement('div');
-                    div.className='search-item';
-                    div.innerHTML=`<span style="color:#7799CC;font-weight:bold;">#${i.ID}</span> ${i.名称}`;
-                    div.addEventListener('click',()=>onClick(i.ID,i.名称));
-                    c.appendChild(div);
-                });
-            } else c.innerHTML='<div style="color:#a0b4cc;padding:8px;font-size:12px;">无匹配</div>';
-        },300);
+        if(_st[inputId]) clearTimeout(_st[inputId]);
+        _st[inputId]=setTimeout(async ()=>{
+            // 预分词用于前端高亮
+            const rawTokens=q.split(/\s+/).filter(t=>t);
+            const st=_searchState[inputId];
+            st._tokens=[];
+            rawTokens.forEach(t=>{
+                const parts=t.match(/[\u4e00-\u9fff]+|[a-zA-Z0-9]+/g);
+                if(parts) st._tokens.push(...parts);
+                else st._tokens.push(t);
+            });
+            st.page=0;
+            fetchPage(inputId,resultId,onClick,0);
+        },200);
     });
 }
 
@@ -354,28 +436,130 @@ async function showDetail(caseId){
     rd.innerHTML=h;
 }
 
-// ===== TAB 3 =====
+// ===== TAB 3: K线图核心逻辑 =====
+let trendChart = null;
 createSearch('trendSearch','trendSearchResults',(id,name)=>{document.getElementById('trendId').value=id;document.getElementById('trendSearch').value=name;document.getElementById('trendSearchResults').innerHTML='';queryTrend();});
 function selectTrend(id){document.getElementById('trendId').value=id;queryTrend();}
+
 async function queryTrend(){
     const id=document.getElementById('trendId').value,ed=document.getElementById('trendError'),rd=document.getElementById('trendResult');
-    ed.textContent='';rd.innerHTML='<div class="loading">⏳</div>';
-    const d=await fetchJSON('/skin/'+id+'/trend');
+    ed.textContent='';rd.innerHTML='<div class="loading">⏳ 加载走势数据...</div>';
+    const period = document.getElementById('trendPeriod').value;
+    const d=await fetchJSON(`/skin/${id}/trend?period=${period}`);
     if(!d||d.错误||d._error){ed.textContent='❌ '+(d?.错误||d?._error||'失败');rd.innerHTML='';return;}
+
     let h=`<h3>📈 ${d.名称}</h3><div class="stat-box" style="margin:8px 0;"><div class="stat-value">¥${d.当前价格}</div><div class="stat-label">当前Buff售价</div></div>`;
-    const pts=d.价格走势;
-    if(pts&&pts.length>0){
-        h+=`<h4 style="margin:12px 0 6px;color:#7799CC;font-size:13px;">📊 Buff近90天价格（${pts.length}个点）</h4>`;
-        const vals=pts.map(p=>p.价格),min=Math.min(...vals),max=Math.max(...vals),rng=max-min||1;
-        h+=`<div class="chart-area"><div class="chart-bars" style="min-width:${pts.length*12}px;">`;
-        for(const p of pts)h+=`<div style="flex:1;height:${((p.价格-min)/rng*100).toFixed(0)}%;background:${p.价格>=pts[0]?.价格?'#22c55e':'#ef4444'};border-radius:2px 2px 0 0;min-width:6px;" title="¥${p.价格} (${p.时间})"></div>`;
-        h+=`</div></div><table><tr><th>日期</th><th>收盘价</th><th>最高</th><th>最低</th></tr>`;
-        for(const p of pts.slice(-15))h+=`<tr><td>${p.时间}</td><td>¥${p.价格}</td><td>¥${p.最高价||'-'}</td><td>¥${p.最低价||'-'}</td></tr>`;
-        h+=`</table>`;
+    const pts = d.价格走势 || [];
+    if(pts.length===0){
+        h+=`<p style="color:#a0b4cc;">暂无足够的价格走势数据</p>`;
+        rd.innerHTML = h;
+        if(trendChart) trendChart.clear();
+        return;
     }
+
+    // 准备 ECharts K 线数据
+    const categories = pts.map(p => p.时间);
+    const ohlc = [];
+    const volumes = [];
+    let prevClose = null;
+    for(let i=0;i<pts.length;i++){
+        const p = pts[i];
+        const close = p.价格;
+        const high = p.最高价 || close;
+        const low = p.最低价 || close;
+        const open = prevClose !== null ? prevClose : close;
+        ohlc.push([open, close, low, high]);
+        volumes.push(p.在售量 || 0);
+        prevClose = close;
+    }
+
+    if(!trendChart){
+        trendChart = echarts.init(document.getElementById('trendChart'));
+    }
+    const option = {
+        title: {
+            text: `${d.名称} · 近${period}天K线图 (Buff)`,
+            left: 'center',
+            textStyle: { color: '#2c3e50', fontSize: 12 }
+        },
+        tooltip: {
+            trigger: 'axis',
+            axisPointer: { type: 'line' },
+            formatter: function(params) {
+                if(!params||params.length===0) return '';
+                let result = params[0].axisValue + '<br/>';
+                for(let i=0;i<params.length;i++){
+                    const s = params[i];
+                    if(s.seriesName==='K线'){
+                        const d = s.data;
+                        result += `📊 K线<br/>开盘: ¥${d[1].toFixed(2)}<br/>收盘: ¥${d[2].toFixed(2)}<br/>最低: ¥${d[3].toFixed(2)}<br/>最高: ¥${d[4].toFixed(2)}<br/>`;
+                    } else if(s.seriesName==='成交量'){
+                        result += `📦 成交量: ${s.value} 件`;
+                    }
+                }
+                return result;
+            }
+        },
+        legend: {
+            data: ['K线', '成交量'],
+            left: 'left',
+            textStyle: { color: '#7799CC' }
+        },
+        grid: [
+            { left: '8%', right: '8%', top: '10%', height: '50%', containLabel: true },
+            { left: '8%', right: '8%', top: '63%', height: '30%', containLabel: true }
+        ],
+        xAxis: [
+            { type: 'category', data: categories, gridIndex: 0, axisLabel: { rotate: 30, interval: Math.ceil(categories.length/10) } },
+            { type: 'category', data: categories, gridIndex: 1, axisLabel: { rotate: 30, interval: Math.ceil(categories.length/10) } }
+        ],
+        yAxis: [
+            { scale: true, gridIndex: 0, name: '价格 (¥)', nameLocation: 'middle', nameGap: 40, axisLabel: { formatter: '¥{value}' } },
+            { scale: true, gridIndex: 1, name: '在售量', nameLocation: 'middle', nameGap: 35 }
+        ],
+        series: [
+            {
+                name: 'K线',
+                type: 'candlestick',
+                data: ohlc,
+                xAxisIndex: 0,
+                yAxisIndex: 0,
+                itemStyle: {
+                    color: '#ef5350',
+                    color0: '#26a69a',
+                    borderColor: '#ef5350',
+                    borderColor0: '#26a69a'
+                },
+            },
+            {
+                name: '成交量',
+                type: 'bar',
+                data: volumes,
+                xAxisIndex: 1,
+                yAxisIndex: 1,
+                color: '#7799CC',
+                barWidth: '60%',
+                tooltip: { valueFormatter: (value) => value + ' 件' }
+            }
+        ],
+        dataZoom: [
+            { type: 'inside', xAxisIndex: [0,1], start: 0, end: 100 },
+            { show: true, xAxisIndex: [0,1], type: 'slider', start: 0, end: 100, bottom: 5 }
+        ],
+        backgroundColor: '#ffffff'
+    };
+    trendChart.setOption(option, true);
+
+    // 数据表格
+    h+=`<h4 style="margin:12px 0 6px;color:#7799CC;font-size:13px;">📋 每日详细数据</h4>
+    <table><thead><tr><th>日期</th><th>收盘价</th><th>最高价</th><th>最低价</th><th>在售量</th></tr></thead><tbody>`;
+    for(const p of pts.slice(-30).reverse()){
+        h+=`<tr><td>${p.时间}</td><td>¥${p.价格}</td><td>¥${p.最高价||'-'}</td><td>¥${p.最低价||'-'}</td><td>${p.在售量||0}件</td></tr>`;
+    }
+    h+=`</tbody></table>`;
     const pl=d.各平台价格;
     if(pl)h+=`<h4 style="margin:12px 0 6px;color:#7799CC;font-size:13px;">🏪 各平台价格</h4><table>${Object.entries(pl).map(([k,v])=>`<tr><td>${k}</td><td>¥${v}</td></tr>`).join('')}</table>`;
-    rd.innerHTML=h;
+    rd.innerHTML = h;
 }
 
 // ===== TAB 4: 挂刀 =====
@@ -399,34 +583,45 @@ async function queryArb(){
     h+=`</table>`;rd.innerHTML=h;
 }
 
-// ===== TAB 5: AI 分析 =====
-createSearch('aiSearch','aiSearchResults',(id,name)=>{document.getElementById('aiSkinId').value=id;document.getElementById('aiSearch').value=name;document.getElementById('aiSearchResults').innerHTML='';queryAI();});
-function selectAI(id){document.getElementById('aiSkinId').value=id;queryAI();}
-async function queryAI(){
-    const id=document.getElementById('aiSkinId').value,ed=document.getElementById('aiError'),rd=document.getElementById('aiResult');
-    ed.textContent='';rd.innerHTML='<div class="loading">⏳ AI 分析中...</div>';
-    const d=await fetchJSON('/analysis/'+id);
+// ===== TAB 7: ML 预测 =====
+createSearch('mlSearch','mlSearchResults',(id,name)=>{document.getElementById('mlSkinId').value=id;document.getElementById('mlSearch').value=name;document.getElementById('mlSearchResults').innerHTML='';queryMLPredict();});
+function selectML(id){document.getElementById('mlSkinId').value=id;queryMLPredict();}
+async function queryMLPredict(){
+    const id=document.getElementById('mlSkinId').value,ed=document.getElementById('mlError'),rd=document.getElementById('mlResult');
+    ed.textContent='';rd.innerHTML='<div class="loading">🧠 ML模型预测中...</div>';
+    const d=await fetchJSON('/mlpredict/'+id, 30000);
     if(!d||d.错误||d._error){ed.textContent='❌ '+(d?.错误||d?._error||'失败');rd.innerHTML='';return;}
     const score=parseInt(d.综合评分);
-    const barColor=score>=70?'#22c55e':score>=50?'#d97706':score>=30?'#ef4444':'#dc2626';
-    let h=`<h3>🤖 ${d.名称}</h3>
+    const barColor=score>=70?'#22c55e':score>=55?'#86efac':score>=40?'#d97706':score>=25?'#f97316':'#ef4444';
+    const kd=d.关键数据||{};
+    let h=`<h3>🧠 ${d.名称}</h3>
         <div class="flex-row" style="margin:10px 0;">
-            <div class="stat-box"><div class="stat-value" style="font-size:2em;color:${barColor};">${d.综合评分}</div><div class="stat-label">综合评分</div></div>
-            <div class="stat-box"><div class="stat-value" style="font-size:1.5em;">${d.结论}</div><div class="stat-label">结论</div></div>
+            <div class="stat-box"><div class="stat-value" style="font-size:1.8em;color:${barColor};">${d.预测方向}</div><div class="stat-label">预测方向</div></div>
+            <div class="stat-box"><div class="stat-value" style="font-size:1.5em;">${d.综合评分}</div><div class="stat-label">综合评分</div></div>
+            <div class="stat-box"><div class="stat-value" style="font-size:1.2em;">置信度: ${d.置信度}</div><div class="stat-label">置信度</div></div>
             <div class="stat-box"><div class="stat-value">${d.当前价格}</div><div class="stat-label">当前价格</div></div>
         </div>
         <div class="score-bar"><div class="score-fill" style="width:${score}%;background:${barColor};"></div></div>
         <p style="margin:12px 0;padding:12px;background:linear-gradient(135deg,#f0f7ff,#f8fafc);border-radius:8px;border:1px solid #c5d6eb;font-size:14px;line-height:1.8;">
-            <b>📝 分析摘要</b><br>${d.分析摘要}</p>
+            <b>📝 预测摘要</b><br>${d.预测摘要}</p>
+        <div style="background:linear-gradient(135deg,#f0fdf4,#f8fafc);border:1px solid #bbf7d0;border-radius:8px;padding:12px;margin-bottom:10px;">
+            <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+                <span style="font-size:16px;font-weight:bold;color:${score>=55?'#22c55e':score>=40?'#d97706':'#ef4444'};">${d.操作建议}</span>
+                <span style="font-size:11px;color:#a0b4cc;">${d.置信度说明}</span>
+            </div>
+            <div style="font-size:13px;line-height:1.8;"><span class="label">买入建议：</span>${d.买入建议}<br>
+            <span class="label">卖出建议：</span>${d.卖出建议}</div>
+        </div>
         <h4 style="color:#7799CC;font-size:13px;margin:12px 0 8px;">📋 信号明细</h4>`;
     for(const s of d.信号明细){
-        const cls=s.includes('🟢')?'signal-green':s.includes('🔴')?'signal-red':s.includes('🟡')||s.includes('🟠')?'signal-yellow':'signal-gray';
+        const cls=s.includes('📈')||s.includes('上涨')||s.includes('强劲')||s.includes('低估')?'signal-green':
+            s.includes('📉')||s.includes('下跌')||s.includes('偏弱')||s.includes('风险')||s.includes('高估')?'signal-red':'signal-gray';
         h+=`<div class="signal-item ${cls}">${s}</div>`;
     }
-    h+=`<h4 style="color:#7799CC;font-size:13px;margin:12px 0 8px;">📊 关键指标</h4><table>`;
-    for(const[k,v]of Object.entries(d.关键指标))h+=`<tr><td>${k}</td><td>${v}</td></tr>`;
-    h+=`</table>`;
-    if(d.LLM分析)h+=`<h4 style="color:#7799CC;font-size:13px;margin:12px 0 8px;">🧠 LLM 投资分析报告</h4><div style="padding:14px;background:linear-gradient(135deg,#f0f7ff,#f8fafc);border-radius:10px;border:1px solid #c5d6eb;font-size:13px;line-height:1.9;white-space:pre-wrap;">${d.LLM分析}</div>`;
+    h+=`<h4 style="color:#7799CC;font-size:13px;margin:12px 0 8px;">📊 关键数据</h4><table>`;
+    for(const[k,v]of Object.entries(kd))h+=`<tr><td style="width:160px;">${k}</td><td>${v}</td></tr>`;
+    h+=`</table>
+        <div style="font-size:11px;color:#a0b4cc;margin-top:10px;padding:8px;background:#f8fafc;border-radius:6px;">${d.技术说明}</div>`;
     rd.innerHTML=h;
 }
 
@@ -447,6 +642,10 @@ async function loadMarketIndex(){
         el.innerHTML=`<span style="color:#a0b4cc;">📊 大盘指数暂不可用</span>`;
     }
 }
+// ECharts 自适应
+window.addEventListener('resize', ()=>{
+    if(trendChart) trendChart.resize();
+});
 </script>
 </body>
 </html>
