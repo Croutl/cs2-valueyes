@@ -4,6 +4,7 @@ CS2 饰品价格预测模型 v3.1
 优化：缓存+超时保护，避免预测阻塞
 """
 import os, csv, pickle, sqlite3, re, warnings, json, urllib3, time
+import requests
 import numpy as np
 from collections import defaultdict
 warnings.filterwarnings('ignore')
