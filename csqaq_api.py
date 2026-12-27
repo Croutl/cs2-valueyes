@@ -2,6 +2,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import HTMLResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 import requests
+import re
 import json
 import sqlite3
 import uvicorn
@@ -9,14 +10,24 @@ import math
 import os
 import urllib3
 import sys
+import threading
+import time
+import traceback
 from datetime import datetime, timedelta
 urllib3.disable_warnings()
 
 app = FastAPI(title="CS2 ValuEyes", version="3.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-# 可前往 https://csqaq.com/ 注册获取自己的 API Token
-API_TOKEN = 'MVNYS1S7S2V3R7Q3E8T707H5'
+# ⚠️ 请替换为你自己的 CSQAQ API Token
+# 建议通过环境变量设置（更安全）：set CSQAQ_API_TOKEN=你的token
+CSQAQ_API_TOKEN = os.environ.get("CSQAQ_API_TOKEN", "")
+if not CSQAQ_API_TOKEN:
+    print("   ⚠️ 环境变量 CSQAQ_API_TOKEN 未设置，外部行情接口需要先配置 CSQAQ_API_TOKEN")
+    print("     建议免费注册 https://csqaq.com/ 获取自己的 Token")
+    print("     设置方式：在 .env 中配置 CSQAQ_API_TOKEN，或设置同名环境变量")
+    CSQAQ_API_TOKEN = ''
+API_TOKEN = CSQAQ_API_TOKEN
 DB_PATH = 'cs_skins.db'
 
 def init_db():
@@ -48,6 +59,18 @@ def init_db():
         conn.commit()
         conn.close()
         print(f"   ✅ 饰品数据库已初始化（{len(all_skins)} 条）")
+    # 始终创建价格历史表（无论数据库是否新建）
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute('''CREATE TABLE IF NOT EXISTS price_history (
+        skin_id INTEGER NOT NULL,
+        price REAL NOT NULL,
+        source TEXT NOT NULL,
+        collected_at TEXT NOT NULL,
+        PRIMARY KEY (skin_id, source, collected_at))''')
+    conn.execute('''CREATE INDEX IF NOT EXISTS idx_price_history_skin
+        ON price_history(skin_id, collected_at)''')
+    conn.commit()
+    conn.close()
     return True
 
 def get_db():
@@ -101,8 +124,9 @@ def get_skin_statistic(skin_id: int):
 def get_chart_data(skin_id: int, key: str = 'sell_price', platform: int = 1, period: int = 90):
     url = "https://api.csqaq.com/api/v1/info/chart"
     payload = {"good_id": str(skin_id), "key": key, "platform": platform, "period": str(period), "style": "all_style"}
+    timeout_val = 15 if period >= 90 else 8
     resp = requests.post(url, headers={'ApiToken': API_TOKEN, 'Content-Type': 'application/json'},
-                         json=payload, verify=False, timeout=8)
+                         json=payload, verify=False, timeout=timeout_val)
     data = safe_json(resp)
     if data and data.get('code') == 200:
         return data['data']
@@ -416,13 +440,13 @@ def get_case_detail(case_id: int):
     }
 
 # ==================== 3️⃣ 价格走势（精简版） ====================
-def get_price_trend(skin_id: int):
+def get_price_trend(skin_id: int, period: int = 90):
     info = get_skin_detail(skin_id)
     if not info:
         return {"错误": "饰品不存在"}
 
     current_price = info.get('buff_sell_price', 0)
-    chart_data = get_chart_data(skin_id, 'sell_price', 1, 90)
+    chart_data = get_chart_data(skin_id, 'sell_price', 1, period)
 
     price_chart = []
     if chart_data and chart_data.get('timestamp'):
@@ -447,19 +471,6 @@ def get_price_trend(skin_id: int):
                 '最低价': min(d['price'] for d in dd),
                 '在售量': dd[-1]['num'],
             })
-        # 最多30个点
-        if len(price_chart) > 30:
-            step = len(price_chart) // 30
-            price_chart = price_chart[::step]
-            if price_chart[-1] != daily[sorted(daily.keys())[-1]]:
-                last_key = sorted(daily.keys())[-1]
-                last_day = daily[last_key]
-                price_chart.append({
-                    '时间': last_key, '价格': last_day[-1]['price'],
-                    '最高价': max(d['price'] for d in last_day),
-                    '最低价': min(d['price'] for d in last_day),
-                    '在售量': last_day[-1]['num'],
-                })
 
     inv = []
     stat = get_skin_statistic(skin_id)
@@ -477,6 +488,22 @@ def get_price_trend(skin_id: int):
     }
 
 # ==================== 4️⃣ AI 分析引擎（大盘 + 个品） ====================
+
+# 自动从 .env 文件加载环境变量（如果有的话）
+_env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+if os.path.exists(_env_path):
+    try:
+        with open(_env_path, 'r', encoding='utf-8') as _f:
+            for _line in _f:
+                _line = _line.strip()
+                if _line and not _line.startswith('#') and '=' in _line:
+                    _k, _v = _line.split('=', 1)
+                    _k, _v = _k.strip(), _v.strip().strip('"\'').strip()
+                    if _k and _v:
+                        os.environ[_k] = _v
+                        print(f"   📄 .env 加载: {_k}={_v[:6]}...{_v[-4:]}")
+    except Exception as _e:
+        print(f"   ⚪ .env 文件读取跳过: {_e}")
 
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
 
@@ -591,86 +618,86 @@ def ai_analyze_skin(skin_id: int) -> dict:
 
     # 规则1：7天涨太多 → 要跌
     if rate_7 > 30:
-        signals.append(f"🔴 近7天涨幅 {rate_7:+.1f}%，超过30%阈值，短期过热，有回调风险")
+        signals.append(f"🔴 近7天爆拉 {rate_7:+.1f}%，已经突破30%的警戒线了。这种涨法历史上很少能持续，短期获利盘随时会砸盘，追高大概率被套。")
         score -= 20
     elif rate_7 > 15:
-        signals.append(f"🟡 近7天涨幅 {rate_7:+.1f}%，涨幅较大，注意追高风险")
+        signals.append(f"🟡 近7天拉了 {rate_7:+.1f}%，涨幅不算小。虽然在主升浪里看着诱人，但这个位置追进去性价比不高，等回调再上车更稳。")
         score -= 10
     elif rate_7 < -20:
-        signals.append(f"🟢 近7天跌幅 {rate_7:+.1f}%，深度回调，可能存在低估机会")
+        signals.append(f"🟢 近7天跌了 {rate_7:+.1f}%，深度回调。恐慌盘该走的都走了，留下来的都是老手。这种超跌往往就是反弹的起点，可以关注起来。")
         score += 15
     else:
-        signals.append(f"⚪ 近7天涨跌 {rate_7:+.1f}%，处于正常波动范围")
+        signals.append(f"⚪ 近7天涨跌 {rate_7:+.1f}%，波动在正常范围内，没什么好慌的。")
         score += 5
 
     # 规则2：大盘 vs 个品
     if market_rate_7 > rate_7 + 10:
-        signals.append(f"🟢 大盘近7天涨 {market_rate_7:+.1f}%，跑赢该饰品 {market_rate_7-rate_7:+.1f}%，可能有补涨空间")
+        signals.append(f"🟢 大盘这波涨了 {market_rate_7:+.1f}%，但这兄弟才动了 {rate_7:+.1f}%，明显跑输大盘。按经验这种滞后品种往往有补涨需求，可以埋伏一手。")
         score += 15
     elif market_rate_7 < rate_7 - 10:
-        signals.append(f"🟡 大盘仅涨 {market_rate_7:+.1f}%，该饰品涨 {rate_7:+.1f}%，跑赢大盘，注意获利回吐")
+        signals.append(f"🟡 大盘才涨 {market_rate_7:+.1f}%，这货已经拉了 {rate_7:+.1f}%，独立行情虽然看着猛，但脱离大盘太远容易回吐。别追了，等回调。")
         score -= 10
     else:
-        signals.append(f"⚪ 大盘近7天 {market_rate_7:+.1f}%，与个品走势基本同步")
+        signals.append(f"⚪ 大盘近7天 {market_rate_7:+.1f}%，这兄弟走势跟大盘基本同步，没什么异常。")
 
     # 规则3：30天趋势判断
     if rate_30 < -25:
-        signals.append(f"🟢 近30天跌 {rate_30:+.1f}%，中期超跌，反弹概率较大")
+        signals.append(f"🟢 近一个月跌了 {rate_30:+.1f}%，这是中期超跌的信号。这市场里的规律就是——跌多了自然会弹，现在反而可能是捡便宜的好时候。")
         score += 10
     elif rate_30 > 50:
-        signals.append(f"🔴 近30天涨 {rate_30:+.1f}%，中期涨幅过大，泡沫风险较高")
+        signals.append(f"🔴 近一个月暴涨 {rate_30:+.1f}%，一个月翻了一半还多，泡沫味已经出来了。现在接盘的风险远大于收益，让进去的人先跑一跑再说。")
         score -= 15
     else:
-        signals.append(f"⚪ 近30天涨跌 {rate_30:+.1f}%，中期趋势平稳")
+        signals.append(f"⚪ 近30天涨跌 {rate_30:+.1f}%，中规中矩，趋势上没有太大问题。")
 
     # 规则4：流动性判断
     if sell_num > 1000:
-        signals.append(f"⚪ Buff在售 {sell_num}件，流动性充足，买卖方便")
+        signals.append(f"⚪ Buff挂单 {sell_num} 件，流动性很足，想买想卖都方便，不用担心砸手里。")
         score += 5
     elif sell_num > 100:
-        signals.append(f"⚪ Buff在售 {sell_num}件，流动性一般")
+        signals.append(f"⚪ Buff挂单 {sell_num} 件，流动性一般，买卖可能需要多挂两天。")
     else:
-        signals.append(f"🟡 Buff在售仅 {sell_num}件，流动性较差，变现可能较慢")
+        signals.append(f"🟡 Buff才 {sell_num} 件在卖，货太少了，真要出货可能得降点价才行。这种货不适合大资金玩。")
         score -= 5
 
     # 规则5：挂刀价值判断
     if steam_price > 0 and price > 0:
         arbitrage_ratio = round(price / steam_price, 3)
         if arbitrage_ratio < 0.8:
-            signals.append(f"🟢 挂刀比例 {arbitrage_ratio}，低于0.8，有挂刀套利空间")
+            signals.append(f"🟢 挂刀比例 {arbitrage_ratio}，低于0.8，懂的都懂——这就是白嫖余额的好机会。挂刀党的最爱。")
             score += 10
         elif arbitrage_ratio < 0.95:
-            signals.append(f"⚪ 挂刀比例 {arbitrage_ratio}，处于合理范围")
+            signals.append(f"⚪ 挂刀比例 {arbitrage_ratio}，正常范围，不算特别划算但也凑合。")
         else:
-            signals.append(f"🔴 挂刀比例 {arbitrage_ratio}，高于0.95，不适合挂刀")
+            signals.append(f"🔴 挂刀比例 {arbitrage_ratio}，高于0.95了，拿它挂刀等于送钱给G胖。")
             score -= 5
 
     # 规则6：30天大盘 vs 个品
     if market_rate_30 > rate_30 + 15:
-        signals.append(f"🟢 大盘近30天涨 {market_rate_30:+.1f}%，该饰品仅涨 {rate_30:+.1f}%，大幅跑输大盘，补涨潜力大")
+        signals.append(f"🟢 大盘近一个月涨了 {market_rate_30:+.1f}%，这货才 {rate_30:+.1f}%，严重跑输大盘。这种滞涨品种补涨起来往往很猛，懂行的已经在悄悄吸筹了。")
         score += 15
     elif market_rate_30 < rate_30 - 15:
-        signals.append(f"🟡 大盘近30天跌 {market_rate_30:+.1f}%，但该饰品逆势涨 {rate_30:+.1f}%，独立行情持续性存疑")
+        signals.append(f"🟡 大盘近一个月跌了 {market_rate_30:+.1f}%，但这货居然逆势涨了 {rate_30:+.1f}%。独立行情看起来很硬，但大盘如果继续跌，它能扛多久？小心补跌。")
         score -= 10
     elif market_rate_30 < -10 and rate_30 > -5:
-        signals.append(f"🟡 大盘近30天跌 {market_rate_30:+.1f}%，该品相对抗跌，关注后续补跌风险")
+        signals.append(f"🟡 大盘近一个月跌了 {market_rate_30:+.1f}%，这兄弟还算抗跌。但要注意——强势股补跌起来才是最狠的。")
         score -= 5
     else:
-        signals.append(f"⚪ 大盘近30天 {market_rate_30:+.1f}%，与个品 {rate_30:+.1f}% 走势基本同步")
+        signals.append(f"⚪ 大盘近30天 {market_rate_30:+.1f}%，个品 {rate_30:+.1f}%，走势基本同步，没什么异常信号。")
 
     # 综合评分 → 结论
     if score >= 70:
         verdict = "🟢 推荐买入"
-        conclusion = "综合各项指标，该饰品目前被低估或处于合理买点，可以考虑入手。"
+        conclusion = "各项数据都在告诉你一个信号：这玩意儿被低估了。无论是从趋势、流动性还是大盘对比来看，现在的价位都算是合理买点。老玩家都懂，这种机会不是天天有。"
     elif score >= 50:
         verdict = "🟡 观望"
-        conclusion = "综合各项指标，该饰品估值中性，建议观望等待更好的入场时机。"
+        conclusion = "数据面上看中规中矩，没有明显的低估也没有泡沫。这种行情最忌讳手痒——等它回调到支撑位再出手，别急着追。稳住，机会是等出来的。"
     elif score >= 30:
         verdict = "🟠 谨慎"
-        conclusion = "综合各项指标，该饰品存在一定高估风险，不建议现在买入。"
+        conclusion = "几个关键指标都亮黄灯了，短期有高估的嫌疑。这波追进去大概率要站岗，不如先放一放，等市场冷静了再说。钱在手里永远有机会。"
     else:
         verdict = "🔴 不推荐"
-        conclusion = "综合各项指标，该饰品明显高估或趋势不佳，建议避开。"
+        conclusion = "这数据看着就不对劲——明显高估了，趋势也不好。聪明钱都在往外撤，你就别往里冲了。这市场里活得久的，都是懂得什么时候不该出手的人。"
 
     # === 如果配置了 DeepSeek API，用 LLM 润色输出 ===
     llm_analysis = None
@@ -714,21 +741,21 @@ def _call_deepseek(name: str, price: float, rate_7: float, rate_30: float,
         "messages": [
             {
                 "role": "system",
-                "content": """你是资深 CS2 饰品市场分析师，擅长用数据说话。你的分析报告要像专业投资顾问写给客户看的。
+                "content": """你是 CS2 饰品市场里摸爬滚打多年的老手，分析报告要像资深玩家在群里给兄弟们的建议一样——专业、直白、不废话。
 
 输出要求：
-1. 先给出明确的结论判断（看涨/看跌/观望）
-2. 然后从短期走势、中期趋势、大盘对比、流动性、性价比 5 个角度展开分析
-3. 最后给出 1-2 条具体建议
+1. 第一句话就给结论——看涨、看跌还是观望，别模棱两可
+2. 从短期走势、中期趋势、大盘对比、流动性、性价比 5 个角度说清楚为什么
+3. 最后甩 1-2 条实在的建议
 
-写作风格：
-- 数据要有依据，不要编造
-- 语气专业但易懂，像是资深玩家在给朋友分析
-- 控制在 300 字以内
-- 每段 1-3 句话，不要长篇大论
+说话风格：
+- 就像跟哥们儿聊天，用词接地气（"这波""拉盘""砸盘""接飞刀""上车"）
+- 数据要有，但别堆砌，点到为止
+- 控制在 300 字以内，每段 1-3 句话
+- 语气可以狠一点，但不说没根据的话
 
-核心规则必须遵守：
-- 近7天涨幅超过30% → 必须提示短期过热有回调风险
+底线规则（必须遵守）：
+- 近7天涨幅超过30% → 必须警告短期过热、回调风险
 - 大盘涨幅大于个品涨幅 → 提示可能有补涨空间
 - 近30天跌幅超过25% → 提示中期超跌反弹机会"""
             },
@@ -755,7 +782,7 @@ def _call_deepseek(name: str, price: float, rate_7: float, rate_30: float,
 【规则信号】
 {signals_text}
 
-请写一份简洁的饰品投资分析报告。"""
+请以 CS 饰品老玩家的身份，给兄弟们写一份实在的投资分析。直说、别绕弯子。"""
             }
         ],
         "temperature": 0.7,
@@ -781,19 +808,19 @@ def _call_deepseek_valuation(name: str, rarity: str, wear: str, price: float, my
         "messages": [
             {
                 "role": "system",
-                "content": """你是 CS2 饰品估值分析师。你的任务是用通俗语言解释一个估值模型的结果，让玩家理解"为什么这个饰品值这个价"。
+                "content": """你是 CS2 饰品估值分析师，用大白话解释为什么这个饰品值这个价。说得要让普通玩家一听就懂。
 
-估值模型由四个维度组成：
-1. 炼金基价：基于品质和磨损的基础价值
-2. 存世稀缺：存世量越少系数越高
-3. 市场深度：市场需求越旺盛系数越高
-4. 趋势健康：超跌时溢价，暴涨时折价
+估值模型四块：
+1. 炼金基价——品质和磨损决定的基本盘
+2. 存世稀缺——货越少越贵，物以稀为贵
+3. 市场深度——买的人多、卖的人少，价格就硬
+4. 趋势健康——超跌是机会，暴涨是泡沫
 
-输出要求：
-- 先说结论：估值是高估还是低估了
-- 简单解释哪个维度起了主要作用
+怎么说话：
+- 先说结论：目前是高估还是低估了
+- 简单说哪个因素影响最大
 - 控制在 100 字以内
-- 语气像资深玩家聊天"""
+- 就像老玩家在跟你盘货，直接干脆"""
             },
             {
                 "role": "user",
@@ -813,7 +840,7 @@ def _call_deepseek_valuation(name: str, rarity: str, wear: str, price: float, my
 - 趋势健康系数：×{health}（{rate_30:+.1f}%近30天）
 - 在售量：{sell_num}件
 
-请用通俗语言解释这个估值结果。"""
+请用大白话说说这个价到底值不值。"""
             }
         ],
         "temperature": 0.5,
@@ -829,17 +856,778 @@ def _call_deepseek_valuation(name: str, rarity: str, wear: str, price: float, my
     print(f"   📊 DeepSeek 估值解读完成 | 输入: {usage.get('prompt_tokens', '?')} tokens | 输出: {usage.get('completion_tokens', '?')} tokens")
     return data['choices'][0]['message']['content']
 
+# ==================== 5️⃣ 历史数据采集器（本地爬虫） ====================
+
+COLLECTOR_INTERVAL = 1800  # 每30分钟采集一次
+HOT_SKIN_IDS = [21632, 243, 19653, 19558, 21763, 19771, 21819, 21015, 21497]
+BATCH_API_URL = "https://api.csqaq.com/api/v1/goods/getPriceByMarketHashName"
+collector_running = False
+collector_skin_queue = set()
+
+def get_market_hash_name(skin_id: int) -> str:
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute('SELECT market_hash_name FROM skins WHERE id=?', (skin_id,)).fetchone()
+        conn.close()
+        return row[0] if row and row[0] else ''
+    except:
+        return ''
+
+def get_market_hash_names(skin_ids: list) -> dict:
+    """批量查询 market_hash_name，返回 {skin_id: market_hash_name}"""
+    if not skin_ids:
+        return {}
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        placeholders = ','.join('?' * len(skin_ids))
+        rows = conn.execute(f'SELECT id, market_hash_name FROM skins WHERE id IN ({placeholders})', skin_ids).fetchall()
+        conn.close()
+        return {row['id']: row['market_hash_name'] or '' for row in rows}
+    except Exception as e:
+        print(f"   ⚠️ 批量查询 market_hash_name 失败: {e}")
+        return {}
+
+def batch_get_prices_by_market_hash(hash_names: list) -> list:
+    """
+    批量获取饰品价格和在售数据
+    POST https://api.csqaq.com/api/v1/goods/getPriceByMarketHashName
+    """
+    if not hash_names:
+        return []
+    try:
+        payload = json.dumps({"marketHashNameList": hash_names})
+        headers = {'ApiToken': API_TOKEN, 'Content-Type': 'application/json'}
+        resp = requests.post(BATCH_API_URL, headers=headers, data=payload, verify=False, timeout=15)
+        data = safe_json(resp)
+        if data and data.get('code') == 200:
+            return data.get('data', [])
+        print(f"   ⚠️ 批量API返回异常: {data.get('msg', '未知') if data else '无响应'}")
+        return []
+    except requests.Timeout:
+        print("   ⚠️ 批量API请求超时")
+    except requests.ConnectionError:
+        print("   ⚠️ 批量API连接失败")
+    except Exception as e:
+        print(f"   ⚠️ 批量API异常: {e}")
+    return []
+
+def save_price_snapshot(skin_id: int, info: dict = None):
+    now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        if info is None:
+            info = get_skin_detail(skin_id)
+        if not info:
+            return False
+        sources = {
+            'buff_sell': info.get('buff_sell_price', 0) or 0,
+            'steam_sell': info.get('steam_sell_price', 0) or 0,
+            'buff_buy': info.get('buff_buy_price', 0) or 0,
+        }
+        conn = sqlite3.connect(DB_PATH)
+        for source, price in sources.items():
+            if price > 0:
+                conn.execute(
+                    'INSERT OR REPLACE INTO price_history (skin_id, price, source, collected_at) VALUES (?, ?, ?, ?)',
+                    (skin_id, price, source, now_str)
+                )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"   ⚠️ 保存价格快照失败 (skin_id={skin_id}): {e}")
+        return False
+
+def save_batch_snapshot(skin_id: int, batch_item: dict):
+    """从批量API返回的单条数据中保存价格快照"""
+    now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        sources = {
+            'buff_sell': batch_item.get('buff_sell_price', 0) or 0,
+            'steam_sell': batch_item.get('steam_sell_price', 0) or 0,
+            'buff_buy': batch_item.get('buff_buy_price', 0) or 0,
+        }
+        conn = sqlite3.connect(DB_PATH)
+        for source, price in sources.items():
+            if price > 0:
+                conn.execute(
+                    'INSERT OR REPLACE INTO price_history (skin_id, price, source, collected_at) VALUES (?, ?, ?, ?)',
+                    (skin_id, price, source, now_str)
+                )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"   ⚠️ 保存批量快照失败 (skin_id={skin_id}): {e}")
+        return False
+
+def get_local_price_history(skin_id: int, days: int = 120, source: str = 'buff_sell'):
+    cutoff = (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        rows = conn.execute(
+            'SELECT price, collected_at FROM price_history WHERE skin_id=? AND source=? AND collected_at>=? ORDER BY collected_at',
+            (skin_id, source, cutoff)
+        ).fetchall()
+        conn.close()
+        if not rows:
+            return []
+        daily = {}
+        for price, ts in rows:
+            day = ts[:10]
+            daily[day] = price
+        result = []
+        for day in sorted(daily.keys()):
+            result.append({'date': day, 'price': daily[day]})
+        return result
+    except Exception as e:
+        print(f"   ⚠️ 读取本地历史失败 (skin_id={skin_id}): {e}")
+        return []
+
+def get_local_price_count(skin_id: int, days: int = 120):
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute(
+            'SELECT COUNT(DISTINCT collected_at) FROM price_history WHERE skin_id=? AND source=? AND collected_at>=?',
+            (skin_id, 'buff_sell', (datetime.now() - timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S'))
+        ).fetchone()
+        conn.close()
+        return row[0] if row else 0
+    except:
+        return 0
+
+def collect_skin_prices(skin_ids: list):
+    """
+    批量采集饰品价格（使用批量API，单次请求最多50个）
+    如果批量API失败，回退到单条查询
+    """
+    if not skin_ids:
+        return 0
+    # 批量查询 market_hash_name
+    hash_map = get_market_hash_names(skin_ids)
+    valid_ids = [sid for sid, h in hash_map.items() if h]
+    if not valid_ids:
+        print("   ⚠️ 批量采集：所有饰品均无 market_hash_name，回退到单条采集")
+        return _collect_fallback(skin_ids)
+
+    hash_names = [hash_map[sid] for sid in valid_ids]
+    count = 0
+
+    # 按最大50个一组分批调用批量API
+    batch_size = 50
+    for i in range(0, len(hash_names), batch_size):
+        batch_hash = hash_names[i:i + batch_size]
+        batch_ids = valid_ids[i:i + batch_size]
+        try:
+            results = batch_get_prices_by_market_hash(batch_hash)
+            if results:
+                # 建立 market_hash_name -> data 的映射
+                result_map = {}
+                for item in results:
+                    mhn = item.get('market_hash_name', '') or item.get('name', '')
+                    if mhn:
+                        result_map[mhn] = item
+                # 保存匹配到的饰品
+                for j, h in enumerate(batch_hash):
+                    if h in result_map:
+                        if save_batch_snapshot(batch_ids[j], result_map[h]):
+                            count += 1
+            else:
+                # 批量API失败，对该批次回退到单条
+                for sid in batch_ids:
+                    info = get_skin_detail(sid)
+                    if info and save_price_snapshot(sid, info):
+                        count += 1
+                    time.sleep(0.3)
+        except Exception as e:
+            print(f"   ⚠️ 批量采集异常，回退单条: {e}")
+            for sid in batch_ids:
+                info = get_skin_detail(sid)
+                if info and save_price_snapshot(sid, info):
+                    count += 1
+                time.sleep(0.3)
+    return count
+
+def _collect_fallback(skin_ids: list):
+    """回退模式：逐条调用 get_skin_detail 采集"""
+    count = 0
+    for sid in skin_ids:
+        try:
+            info = get_skin_detail(sid)
+            if info and save_price_snapshot(sid, info):
+                count += 1
+            time.sleep(0.3)
+        except Exception as e:
+            print(f"   ⚠️ 回退采集失败 skin_id={sid}: {e}")
+    return count
+
+def background_collector_loop():
+    global collector_running
+    collector_running = True
+    print(f"   🔄 后台价格采集器已启动（每{COLLECTOR_INTERVAL//60}分钟采集一次，使用批量API）")
+    while collector_running:
+        try:
+            queue = list(collector_skin_queue)
+            if queue:
+                batch = queue[:50]
+                for sid in batch:
+                    collector_skin_queue.discard(sid)
+                n = collect_skin_prices(batch)
+                if n > 0:
+                    print(f"   📥 后台采集：成功保存 {n}/{len(batch)} 个饰品的价格快照")
+            # 每轮也自动采集热门饰品（保证热门数据最新）
+            n = collect_skin_prices(HOT_SKIN_IDS)
+            print(f"   📥 热门饰品采集：{n}/{len(HOT_SKIN_IDS)} 个已更新")
+        except Exception as e:
+            print(f"   ⚠️ 后台采集循环异常: {e}")
+        for _ in range(COLLECTOR_INTERVAL):
+            if not collector_running:
+                break
+            time.sleep(1)
+
+def start_background_collector():
+    t = threading.Thread(target=background_collector_loop, daemon=True)
+    t.start()
+    return t
+
+# ==================== 6️⃣ 价格预测模型（技术分析） ====================
+
+def _calc_sma(prices: list, period: int) -> list:
+    """计算简单移动平均线"""
+    result = []
+    for i in range(len(prices)):
+        if i < period - 1:
+            result.append(None)
+        else:
+            result.append(sum(prices[i-period+1:i+1]) / period)
+    return result
+
+def _calc_rsi(prices: list, period: int = 14) -> list:
+    """计算 RSI 相对强弱指数"""
+    if len(prices) < period + 1:
+        return [None] * len(prices)
+    result = [None] * period
+    gains, losses = 0, 0
+    for i in range(1, period + 1):
+        diff = prices[i] - prices[i-1]
+        if diff >= 0:
+            gains += diff
+        else:
+            losses += abs(diff)
+    avg_gain = gains / period
+    avg_loss = losses / period
+    rs = avg_gain / avg_loss if avg_loss > 0 else 100
+    result.append(100 - (100 / (1 + rs)))
+    for i in range(period + 1, len(prices)):
+        diff = prices[i] - prices[i-1]
+        gain = diff if diff > 0 else 0
+        loss = abs(diff) if diff < 0 else 0
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+        rs = avg_gain / avg_loss if avg_loss > 0 else 100
+        result.append(100 - (100 / (1 + rs)))
+    return result
+
+def _calc_bollinger(prices: list, period: int = 20, std_mult: float = 2.0) -> dict:
+    """计算布林带"""
+    sma = _calc_sma(prices, period)
+    upper, lower = [], []
+    for i in range(len(prices)):
+        if sma[i] is None:
+            upper.append(None)
+            lower.append(None)
+        else:
+            sq_diffs = sum((prices[j] - sma[i]) ** 2 for j in range(i-period+1, i+1))
+            std = (sq_diffs / period) ** 0.5
+            upper.append(sma[i] + std_mult * std)
+            lower.append(sma[i] - std_mult * std)
+    return {"sma": sma, "upper": upper, "lower": lower}
+
+def _calc_macd(prices: list, fast: int = 12, slow: int = 26, signal: int = 9) -> dict:
+    """计算 MACD"""
+    ema_fast = _calc_ema(prices, fast)
+    ema_slow = _calc_ema(prices, slow)
+    macd_line = []
+    for i in range(len(prices)):
+        if ema_fast[i] is None or ema_slow[i] is None:
+            macd_line.append(None)
+        else:
+            macd_line.append(ema_fast[i] - ema_slow[i])
+    signal_line = _calc_ema(macd_line, signal) if macd_line else []
+    histogram = []
+    for i in range(len(macd_line)):
+        if macd_line[i] is None or signal_line[i] is None:
+            histogram.append(None)
+        else:
+            histogram.append(macd_line[i] - signal_line[i])
+    return {"macd": macd_line, "signal": signal_line, "histogram": histogram}
+
+def _calc_ema(data: list, period: int) -> list:
+    """计算指数移动平均线"""
+    result = []
+    multiplier = 2 / (period + 1)
+    ema = None
+    for i, val in enumerate(data):
+        if val is None:
+            result.append(None)
+            continue
+        if ema is None:
+            # 第一个有效值用 SMA 初始化
+            count = 0
+            total = 0
+            for j in range(max(0, i-period+1), i+1):
+                if data[j] is not None:
+                    total += data[j]
+                    count += 1
+            if count >= period:
+                ema = total / count
+            elif count > 0:
+                ema = total / count
+            else:
+                result.append(None)
+                continue
+        else:
+            ema = (val - ema) * multiplier + ema
+        result.append(ema)
+    return result
+
+def _find_support_resistance(prices: list, lookback: int = 30) -> dict:
+    """寻找支撑位和阻力位（基于局部极值）"""
+    if len(prices) < 10:
+        return {"support": min(prices) if prices else 0, "resistance": max(prices) if prices else 0}
+
+    recent = prices[-min(lookback, len(prices)):]
+    peaks, troughs = [], []
+    for i in range(2, len(recent) - 2):
+        if recent[i] > recent[i-1] and recent[i] > recent[i-2] and recent[i] > recent[i+1] and recent[i] > recent[i+2]:
+            peaks.append(recent[i])
+        if recent[i] < recent[i-1] and recent[i] < recent[i-2] and recent[i] < recent[i+1] and recent[i] < recent[i+2]:
+            troughs.append(recent[i])
+
+    resistance = max(peaks) if peaks else max(recent)
+    support = min(troughs) if troughs else min(recent)
+
+    # 多重极值聚类：取最常见的价格区间作为更强力的支撑/阻力
+    def cluster(values: list, threshold: float = 0.02) -> list:
+        if not values:
+            return []
+        sorted_vals = sorted(values)
+        clusters = [[sorted_vals[0]]]
+        for v in sorted_vals[1:]:
+            if abs(v - sum(clusters[-1]) / len(clusters[-1])) / max(sum(clusters[-1]) / len(clusters[-1]), 0.01) < threshold:
+                clusters[-1].append(v)
+            else:
+                clusters.append([v])
+        return [sum(c) / len(c) for c in clusters]
+
+    clustered_peaks = cluster(peaks)
+    clustered_troughs = cluster(troughs)
+
+    return {
+        "support": round(min(troughs) if troughs else min(recent), 2),
+        "resistance": round(max(peaks) if peaks else max(recent), 2),
+        "strong_support": round(min(clustered_troughs), 2) if clustered_troughs else round(min(recent), 2),
+        "strong_resistance": round(max(clustered_peaks), 2) if clustered_peaks else round(max(recent), 2),
+    }
+
+def _calc_price_momentum(prices: list) -> dict:
+    """计算多个时间维度的价格动量"""
+    if not prices:
+        return {}
+    current = prices[-1]
+    return {
+        "momentum_1d": round((current - prices[-2]) / prices[-2] * 100, 2) if len(prices) >= 2 and prices[-2] > 0 else 0,
+        "momentum_3d": round((current - prices[-4]) / prices[-4] * 100, 2) if len(prices) >= 4 and prices[-4] > 0 else 0,
+        "momentum_7d": round((current - prices[-8]) / prices[-8] * 100, 2) if len(prices) >= 8 and prices[-8] > 0 else 0,
+        "momentum_14d": round((current - prices[-15]) / prices[-15] * 100, 2) if len(prices) >= 15 and prices[-15] > 0 else 0,
+        "momentum_30d": round((current - prices[-31]) / prices[-31] * 100, 2) if len(prices) >= 31 and prices[-31] > 0 else 0,
+    }
+
+def predict_skin_trend(skin_id: int) -> dict:
+    """
+    饰品价格预测模型 v1.0
+    基于技术分析（SMA、RSI、布林带、MACD、支撑阻力）预测短期价格走向
+    """
+    info = get_skin_detail(skin_id)
+    if not info:
+        return {"错误": "饰品不存在"}
+
+    name = info.get('name', '')
+    current_price = info.get('buff_sell_price', 0) or 0
+    chart_data = None
+    prices = []
+    num_data = []
+    timestamps = []
+    used_local = False
+
+    # 先试120天，超时就降级到90天
+    for period in [120, 90]:
+        try:
+            chart_data = get_chart_data(skin_id, 'sell_price', 1, period)
+            if chart_data and chart_data.get('timestamp') and len(chart_data.get('main_data', [])) >= 20:
+                break
+            chart_data = None
+        except Exception as e:
+            err_str = str(e)
+            if 'timeout' in err_str.lower() or 'timed out' in err_str.lower() or 'timeout' in type(e).__name__.lower():
+                print(f"   ⚠️ 获取{period}天数据超时，尝试降级...")
+            else:
+                print(f"   ⚠️ 获取{period}天数据异常: {e}")
+            chart_data = None
+
+    if chart_data and chart_data.get('timestamp'):
+        timestamps = chart_data['timestamp']
+        prices = [p if p is not None else 0 for p in chart_data['main_data']]
+        num_data = chart_data.get('num_data', [])
+        chart_days = len(set(datetime.fromtimestamp(t / 1000).strftime('%Y-%m-%d') for t in timestamps))
+    else:
+        chart_days = 0
+
+    # 如果 API 数据不足，从本地历史数据库补全
+    local_data = get_local_price_history(skin_id, 120)
+    if len(prices) < 20 and local_data and len(local_data) >= 5:
+        local_prices = [p['price'] for p in local_data]
+        # 避免重复：API 最近一天和本地最后一天相同则跳过
+        same_last_day = False
+        if timestamps and chart_days > 0 and local_data:
+            api_last_day = datetime.fromtimestamp(timestamps[-1] / 1000).strftime('%Y-%m-%d')
+            if local_data[-1]['date'] == api_last_day:
+                same_last_day = True
+        if same_last_day:
+            local_prices = local_prices[:-1]
+        # 用本地数据覆盖或补全
+        if len(prices) < len(local_prices):
+            prices = local_prices
+            used_local = True
+            print(f"   📀 使用本地历史数据 ({len(prices)} 天) 补充 API 数据不足")
+
+    if len(prices) < 20:
+        # 把该饰品加入采集队列，确保下次有数据
+        collector_skin_queue.add(skin_id)
+        return {"错误": f"历史数据不足（仅{len(prices)}个数据点），已加入采集队列，请过几小时后再试"}
+
+    if current_price <= 0:
+        collector_skin_queue.add(skin_id)
+        return {"错误": "当前饰品价格异常（≤0），无法进行技术分析，已加入采集队列"}
+
+    # 检查价格是否全部相同（技术指标无法计算）
+    if max(prices) - min(prices) < 0.01:
+        print(f"   ⚠️ 价格序列几乎无波动 ({min(prices)}~{max(prices)})，数据可能存在问题")
+        # 极端情况下仍然继续，技术指标会给出中性结果
+
+    collector_skin_queue.add(skin_id)
+
+    # === 1. 计算所有技术指标 ===
+    sma_5 = _calc_sma(prices, 5)
+    sma_20 = _calc_sma(prices, 20)
+    sma_60 = _calc_sma(prices, 60)
+    rsi_values = _calc_rsi(prices, 14)
+    bollinger = _calc_bollinger(prices, 20)
+    macd = _calc_macd(prices)
+    momentum = _calc_price_momentum(prices)
+    sr = _find_support_resistance(prices, 30)
+
+    last_idx = len(prices) - 1
+    current_sma_5 = sma_5[last_idx] if sma_5[last_idx] is not None else current_price
+    current_sma_20 = sma_20[last_idx] if sma_20[last_idx] is not None else current_price
+    current_sma_60 = sma_60[last_idx] if sma_60[last_idx] is not None else current_price
+    current_rsi = rsi_values[last_idx] if rsi_values[last_idx] is not None else 50
+    current_upper = bollinger["upper"][last_idx] if bollinger["upper"][last_idx] is not None else current_price * 1.1
+    current_lower = bollinger["lower"][last_idx] if bollinger["lower"][last_idx] is not None else current_price * 0.9
+    current_macd = macd["macd"][last_idx] if macd["macd"][last_idx] is not None else 0
+    current_signal = macd["signal"][last_idx] if macd["signal"][last_idx] is not None else 0
+    current_hist = macd["histogram"][last_idx] if macd["histogram"][last_idx] is not None else 0
+
+    # === 2. 多维评分系统（-100 ~ +100）===
+    trend_score = 0      # 趋势得分
+    momentum_score = 0   # 动量得分
+    volatility_score = 0 # 波动得分
+    volume_score = 0     # 成交量得分
+
+    # ---------- 趋势分析（权重40%） ----------
+    # SMA 排列判断趋势
+    if current_sma_5 > current_sma_20 > current_sma_60:
+        trend_score += 40  # 多头排列，强上升趋势
+    elif current_sma_5 > current_sma_20:
+        trend_score += 20  # 短中期多头
+    elif current_sma_5 < current_sma_20 < current_sma_60:
+        trend_score -= 40  # 空头排列，强下降趋势
+    elif current_sma_5 < current_sma_20:
+        trend_score -= 20  # 短中期空头
+
+    # 价格 vs SMA
+    sma_5_ratio = current_price / current_sma_5 if current_sma_5 > 0 else 1
+    if sma_5_ratio > 1.03:
+        trend_score += 10  # 价格在 SMA5 上方，短期强势
+    elif sma_5_ratio < 0.97:
+        trend_score -= 10  # 价格在 SMA5 下方，短期弱势
+
+    # SMA 金叉/死叉判断（最近5期内是否发生）
+    for i in range(max(0, last_idx - 5), last_idx):
+        if sma_5[i] is not None and sma_20[i] is not None:
+            prev_sma_5 = sma_5[i-1] if i > 0 and sma_5[i-1] is not None else sma_5[i]
+            prev_sma_20 = sma_20[i-1] if i > 0 and sma_20[i-1] is not None else sma_20[i]
+            if prev_sma_5 <= prev_sma_20 and sma_5[i] > sma_20[i]:
+                trend_score += 15  # 金叉
+                break
+            elif prev_sma_5 >= prev_sma_20 and sma_5[i] < sma_20[i]:
+                trend_score -= 15  # 死叉
+                break
+
+    # ---------- 动量分析（权重30%） ----------
+    # RSI 判断
+    if current_rsi < 25:
+        momentum_score += 40  # 严重超卖，反弹概率大
+    elif current_rsi < 35:
+        momentum_score += 25  # 超卖
+    elif current_rsi < 45:
+        momentum_score += 10  # 偏弱但接近中性
+    elif current_rsi > 75:
+        momentum_score -= 40  # 严重超买，回调风险大
+    elif current_rsi > 65:
+        momentum_score -= 25  # 超买
+    elif current_rsi > 55:
+        momentum_score -= 10  # 偏强但接近中性
+
+    # MACD 判断
+    if current_macd > current_signal and current_hist > 0:
+        momentum_score += 20  # MACD 金叉，动量向上
+    elif current_macd < current_signal and current_hist < 0:
+        momentum_score -= 20  # MACD 死叉，动量向下
+
+    # MACD 柱体变化趋势（最近3期）
+    hist_trend = 0
+    for i in range(max(2, last_idx - 2), last_idx + 1):
+        if macd["histogram"][i] is not None and macd["histogram"][i-1] is not None:
+            if macd["histogram"][i] > macd["histogram"][i-1]:
+                hist_trend += 1
+            elif macd["histogram"][i] < macd["histogram"][i-1]:
+                hist_trend -= 1
+    if hist_trend >= 2:
+        momentum_score += 10  # 柱体持续放大，动量增强
+    elif hist_trend <= -2:
+        momentum_score -= 10  # 柱体持续缩小，动量减弱
+
+    # 短期价格动量
+    mom_7d = momentum.get("momentum_7d", 0)
+    if mom_7d > 15:
+        momentum_score -= 15  # 短期涨太快，回调风险
+    elif mom_7d < -15:
+        momentum_score += 15  # 短期跌太猛，反弹机会
+    elif mom_7d > 5:
+        momentum_score += 5
+    elif mom_7d < -5:
+        momentum_score -= 5
+
+    # ---------- 波动分析（权重15%） ----------
+    # 布林带位置
+    bb_range = current_upper - current_lower
+    if bb_range > 0:
+        bb_position = (current_price - current_lower) / bb_range
+        if bb_position > 0.95:
+            volatility_score -= 20  # 触及上轨，可能回调
+        elif bb_position < 0.05:
+            volatility_score += 20  # 触及下轨，可能反弹
+        elif bb_position > 0.8:
+            volatility_score -= 10
+        elif bb_position < 0.2:
+            volatility_score += 10
+
+    # 布林带宽度变化（带宽收窄→可能变盘）
+    if len(prices) > 25:
+        bb_width_now = (current_upper - current_lower) / current_sma_20 if current_sma_20 > 0 else 0
+        prev_upper = bollinger["upper"][last_idx-5] if bollinger["upper"][last_idx-5] is not None else current_upper
+        prev_lower = bollinger["lower"][last_idx-5] if bollinger["lower"][last_idx-5] is not None else current_lower
+        prev_sma_20_val = sma_20[last_idx-5] if sma_20[last_idx-5] is not None else current_sma_20
+        bb_width_prev = (prev_upper - prev_lower) / prev_sma_20_val if prev_sma_20_val > 0 else 0
+        if bb_width_now < bb_width_prev * 0.9:
+            volatility_score += 10  # 带宽收窄，蓄势待变
+
+    # ---------- 成交量分析（权重15%） ----------
+    if len(num_data) > 5 and any(n is not None for n in num_data):
+        recent_volumes = [n for n in num_data[-10:] if n is not None]
+        older_volumes = [n for n in num_data[-20:-10] if n is not None]
+        if recent_volumes and older_volumes:
+            avg_recent = sum(recent_volumes) / len(recent_volumes)
+            avg_older = sum(older_volumes) / len(older_volumes)
+            if avg_older > 0:
+                vol_ratio = avg_recent / avg_older
+                if vol_ratio > 1.5 and trend_score > 0:
+                    volume_score += 15  # 放量上涨
+                elif vol_ratio > 1.5 and trend_score < 0:
+                    volume_score -= 15  # 放量下跌
+                elif vol_ratio < 0.5 and trend_score < 0:
+                    volume_score += 5   # 缩量下跌，抛压减弱
+
+    # === 3. 综合评分 ===
+    total_score = trend_score * 0.4 + momentum_score * 0.3 + volatility_score * 0.15 + volume_score * 0.15
+    total_score = max(-100, min(100, total_score))
+
+    # === 4. 预测结论 ===
+    if total_score >= 35:
+        if current_rsi < 30:
+            prediction = "📈 看涨（强烈）"
+            direction = "up_strong"
+            confidence = "高"
+            summary = f"RSI已经跌到 {current_rsi:.0f}，严重超卖了，这种深跌在历史上基本都跟着一波强力反弹。技术面和情绪面都在酝酿反转信号。"
+        else:
+            prediction = "📈 看涨"
+            direction = "up"
+            confidence = "中高"
+            summary = "多项技术指标共振向上，短期趋势已经走出来了。跟着趋势走，不猜顶，不吃亏。"
+    elif total_score >= 15:
+        prediction = "↗️ 偏多"
+        direction = "up_weak"
+        confidence = "中"
+        summary = "指标微微偏多，虽然没有形成强烈信号，但多头已经开始试探了。可以小仓位试试水温。"
+    elif total_score > -15:
+        prediction = "➡️ 横盘震荡"
+        direction = "neutral"
+        confidence = "中"
+        summary = "多空力量差不多，谁也没占着便宜。这种行情最忌讳频繁交易，耐心等方向选出来再说。"
+    elif total_score > -35:
+        prediction = "↘️ 偏空"
+        direction = "down_weak"
+        confidence = "中"
+        summary = "指标微微偏空，空头稍微占优。虽然没到崩盘的程度，但最好别跟趋势对着干。"
+    else:
+        if current_rsi > 70:
+            prediction = "📉 看跌（强烈）"
+            direction = "down_strong"
+            confidence = "高"
+            summary = f"RSI已经到了 {current_rsi:.0f}，严重超买。历史经验告诉我们，这种位置追进去的基本都是接盘侠。"
+        else:
+            prediction = "📉 看跌"
+            direction = "down"
+            confidence = "中高"
+            summary = "技术指标全都指向下跌，短期趋势偏弱。老话说得好——下跌趋势里别抄底，等企稳再说。"
+
+    # === 5. 买卖建议 ===
+    buy_advice = ""
+    sell_advice = ""
+    action = ""
+
+    support = sr.get("support", current_price * 0.9)
+    resistance = sr.get("resistance", current_price * 1.1)
+    strong_support = sr.get("strong_support", current_price * 0.85)
+    strong_resistance = sr.get("strong_resistance", current_price * 1.15)
+
+    if direction in ("up", "up_strong", "up_weak"):
+        action = "🟢 买入 / 持有"
+        buy_advice = f"现价 ¥{current_price:.2f} 可以建仓，如果回踩到 ¥{support:.2f} 别犹豫，直接加仓。这个位置筹码性价比很高。"
+        sell_advice = f"第一目标看 ¥{resistance:.2f}，一旦放量突破，下一站就是 ¥{strong_resistance:.2f}。分批止盈最稳妥。"
+        if direction == "up_strong":
+            buy_advice += " 信号很强，可以适当上仓位。"
+    elif direction in ("down", "down_strong", "down_weak"):
+        action = "🔴 卖出 / 回避"
+        buy_advice = f"别急着接飞刀，等价格回到 ¥{strong_support:.2f} 附近再考虑。现在进去就是给别人抬轿子。"
+        sell_advice = f"仓位重的建议先减一些，支撑位在 ¥{support:.2f} 附近。破了就走人，别扛单。"
+        if direction == "down_strong":
+            sell_advice += " 强烈卖出信号，这时候犹豫就是亏钱。"
+    else:
+        action = "⚪ 持有观望"
+        buy_advice = f"想入手的话，在 ¥{support:.2f} ~ ¥{strong_support:.2f} 之间挂单慢慢接，别一次性打完子弹。"
+        sell_advice = f"想出的可以在 ¥{resistance:.2f} ~ ¥{strong_resistance:.2f} 区间挂单，分批出最稳妥。"
+
+    # === 6. 风险等级 ===
+    bb_width_pct = (current_upper - current_lower) / current_price * 100 if current_price > 0 else 0
+    if bb_width_pct > 15:
+        risk_level = "高"
+        risk_note = f"布林带宽度 {bb_width_pct:.1f}%，波动非常大。心脏不好的别重仓，这个幅度的波动分分钟让人破防。"
+    elif bb_width_pct > 8:
+        risk_level = "中"
+        risk_note = f"布林带宽度 {bb_width_pct:.1f}%，正常波动范围。控制好仓位，不要一次性打光子弹。"
+    else:
+        risk_level = "低"
+        risk_note = f"布林带宽度 {bb_width_pct:.1f}%，波动很小。成交不活跃的时候，大资金进出容易被针对。"
+
+    # === 7. 生成技术指标摘要 ===
+    indicators = {
+        "RSI(14)": f"{current_rsi:.1f}",
+        "RSI信号": "超买" if current_rsi > 70 else ("超卖" if current_rsi < 30 else "中性"),
+        "SMA(5)": f"¥{current_sma_5:.2f}",
+        "SMA(20)": f"¥{current_sma_20:.2f}",
+        "SMA(60)": f"¥{current_sma_60:.2f}" if sma_60[last_idx] is not None else "N/A",
+        "SMA排列": "多头排列 ↑" if current_sma_5 > current_sma_20 > current_sma_60 else ("空头排列 ↓" if current_sma_5 < current_sma_20 < current_sma_60 else "交叉/整理"),
+        "布林上轨": f"¥{current_upper:.2f}",
+        "布林下轨": f"¥{current_lower:.2f}",
+        "布林位置": "上轨附近" if current_price > current_upper * 0.95 else ("下轨附近" if current_price < current_lower * 1.05 else "中轨区域"),
+        "MACD": f"{current_macd:+.2f}",
+        "MACD信号": f"{current_signal:+.2f}",
+        "MACD柱": f"{current_hist:+.2f}",
+        "MACD状态": "金叉 ↑" if current_macd > current_signal else "死叉 ↓",
+        "支撑位": f"¥{support:.2f}",
+        "阻力位": f"¥{resistance:.2f}",
+        "强支撑": f"¥{strong_support:.2f}",
+        "强阻力": f"¥{strong_resistance:.2f}",
+    }
+
+    return {
+        "名称": name,
+        "当前价格": f"¥{current_price}",
+        "预测": {
+            "方向": prediction,
+            "综合评分": f"{total_score:+.1f}/100",
+            "置信度": confidence,
+            "摘要": summary,
+            "趋势得分": f"{trend_score:+.1f}",
+            "动量得分": f"{momentum_score:+.1f}",
+            "波动得分": f"{volatility_score:+.1f}",
+            "量能得分": f"{volume_score:+.1f}",
+        },
+        "买卖建议": {
+            "操作建议": action,
+            "买入建议": buy_advice,
+            "卖出建议": sell_advice,
+            "建议止损": f"¥{support * 0.95:.2f}" if direction in ("up", "up_strong", "neutral") else f"¥{current_price * 0.95:.2f}",
+            "建议止盈": f"¥{resistance:.2f}",
+        },
+        "技术指标": indicators,
+        "价格动量": momentum,
+        "风险等级": risk_level,
+        "风险提示": risk_note,
+        "数据来源": "本地采集数据库" if used_local else "CSQAQ API",
+    }
+
 # ==================== API 接口 ====================
 
 @app.get("/search")
-def search_skins(q: str = Query("")):
+def search_skins(q: str = Query(""), page: int = Query(0), page_size: int = Query(10)):
     if not q:
-        return {"结果数": 0, "数据": []}
+        return {"结果数": 0, "数据": [], "总页数": 0, "当前页": 0}
     conn = get_db()
-    c = conn.execute('SELECT id, name FROM skins WHERE name LIKE ? LIMIT 20', (f'%{q}%',))
-    r = [{"ID": row['id'], "名称": row['name']} for row in c.fetchall()]
+    # 智能分词：自动分离中英文混合输入（如"液化mp5" → ["液化","mp5"]）
+    # 同时兼容空格分词（如"AK 新红" → ["AK","新红"]）
+    raw_tokens = q.split()
+    tokens = []
+    for t in raw_tokens:
+        # 将单个token中的中英文分开
+        parts = re.findall(r'[\u4e00-\u9fff]+|[a-zA-Z0-9]+', t)
+        tokens.extend(parts)
+    if not tokens:
+        tokens = [q]
+    # 去重保留顺序
+    seen = set()
+    tokens = [t for t in tokens if not (t in seen or seen.add(t))]
+    conditions = ' AND '.join(['name LIKE ?' for _ in tokens])
+    params = [f'%{t}%' for t in tokens]
+    # 先查总数
+    count_c = conn.execute(f'SELECT COUNT(*) FROM skins WHERE {conditions}', params)
+    total = count_c.fetchone()[0]
+    # 分页查询
+    offset = page * page_size
+    c = conn.execute(f'SELECT id, name FROM skins WHERE {conditions} ORDER BY id LIMIT ? OFFSET ?',
+                     params + [page_size + 1, offset])  # 多取1条判断是否有下一页
+    rows = c.fetchall()
+    has_next = len(rows) > page_size
+    r = [{"ID": row['id'], "名称": row['name']} for row in rows[:page_size]]
     conn.close()
-    return {"结果数": len(r), "数据": r}
+    return {
+        "结果数": total,
+        "数据": r,
+        "总页数": max(1, (total + page_size - 1) // page_size),
+        "当前页": page,
+        "下一页": page + 1 if has_next else -1,
+    }
 
 @app.get("/skin/{skin_id}")
 def get_skin(skin_id: int):
@@ -914,8 +1702,65 @@ def ai_analysis(skin_id: int):
     return ai_analyze_skin(skin_id)
 
 @app.get("/skin/{skin_id}/trend")
-def skin_trend(skin_id: int):
-    return get_price_trend(skin_id)
+def skin_trend(skin_id: int, period: int = Query(90)):
+    return get_price_trend(skin_id, period)
+
+@app.get("/predict/{skin_id}")
+def predict_skin(skin_id: int):
+    """饰品价格预测（基于技术分析）"""
+    try:
+        info = get_skin_detail(skin_id)
+        if info:
+            save_price_snapshot(skin_id, info)
+    except Exception as e:
+        print(f"   ⚪ 预测触发快照采集跳过: {e}")
+    try:
+        return predict_skin_trend(skin_id)
+    except Exception as e:
+        print(f"   ❌ 预测过程异常 (skin_id={skin_id}): {e}")
+        traceback.print_exc()
+        return {"错误": f"预测过程异常: {str(e)}"}
+
+@app.get("/mlpredict/{skin_id}")
+def ml_predict_skin(skin_id: int):
+    """ML价格预测（基于爬取数据和机器学习模型）"""
+    try:
+        from price_predictor import predict_by_skin_id
+        result = predict_by_skin_id(skin_id)
+        if 'error' in result:
+            return {"错误": result['error']}
+        return result
+    except Exception as e:
+        traceback.print_exc()
+        return {"错误": f"ML预测异常: {str(e)}"}
+
+@app.get("/collect/{skin_id}")
+def collect_skin(skin_id: int):
+    """手动采集一个饰品的价格快照"""
+    ok = save_price_snapshot(skin_id)
+    if ok:
+        cnt = get_local_price_count(skin_id, 120)
+        return {"状态": "成功", "饰品ID": skin_id, "本地已有天数": cnt}
+    return {"错误": "采集失败，请检查饰品ID是否正确"}
+
+@app.get("/collect/status")
+def collect_status():
+    """查看采集器运行状态"""
+    total_skins = 0
+    try:
+        conn = sqlite3.connect(DB_PATH)
+        row = conn.execute('SELECT COUNT(DISTINCT skin_id) FROM price_history').fetchone()
+        total_skins = row[0] if row else 0
+        conn.close()
+    except:
+        pass
+    return {
+        "采集器运行中": collector_running,
+        "采集队列长度": len(collector_skin_queue),
+        "已采集饰品数": total_skins,
+        "热门饰品": HOT_SKIN_IDS,
+        "采集间隔": f"{COLLECTOR_INTERVAL//60}分钟",
+    }
 
 @app.get("/market/index")
 def market_index():
@@ -979,19 +1824,43 @@ if __name__ == "__main__":
         print("   ✅ DEEPSEEK_API_KEY 已配置，AI 分析将使用 LLM 润色")
     else:
         print("   ⚠️ DEEPSEEK_API_KEY 未设置，AI 分析仅使用规则引擎（不影响核心功能）")
-        print("     设置方式：set DEEPSEEK_API_KEY=你的key")
+        print("     配置方式：在 .env 文件中添加 DEEPSEEK_API_KEY=你的key")
+        print("     或者：export DEEPSEEK_API_KEY=你的key")
     print("   📡 绑定 IP 到 API 白名单...")
     bind_success = bind_current_ip()
     if not bind_success:
         print("   ⚠️ IP 绑定未确认，API 请求可能因 IP 校验失败")
     print("   ⏳ 预热大盘指数数据...")
     get_market_index()
+    print("   ⏳ 启动后台价格采集器...")
+    start_background_collector()
+    print("   ⏳ 预采集热门饰品价格...")
+    try:
+        for sid in HOT_SKIN_IDS[:5]:
+            info = get_skin_detail(sid)
+            if info:
+                save_price_snapshot(sid, info)
+            time.sleep(0.5)
+        print(f"   ✅ 预采集完成，后续每{COLLECTOR_INTERVAL//60}分钟自动更新")
+    except Exception as e:
+        print(f"   ⚪ 预采集跳过（{e}），后台采集器将持续工作")
+    print("   ⏳ 预热ML价格预测模型...")
+    try:
+        from price_predictor import train_model
+        train_model()
+        print("   ✅ ML价格预测模型已就绪")
+    except Exception as e:
+        print(f"   ⚪ ML模型加载跳过（{e}），预测降级为规则引擎")
     print(f"   {'GET':<8} /skin/{{id}}               查饰品价格+估值")
     print(f"   {'GET':<8} /search?q=                 搜索饰品")
     print(f"   {'GET':<8} /cases/roi/list            武器箱ROI排行榜")
     print(f"   {'GET':<8} /case/{{id}}/detail         武器箱详情（含内含物）")
     print(f"   {'GET':<8} /case/{{id}}/roi            回报率走势")
     print(f"   {'GET':<8} /analysis/{{id}}            AI 投资分析（核心创新）")
+    print(f"   {'GET':<8} /predict/{{id}}             价格预测模型（技术分析 v1.0）")
+    print(f"   {'GET':<8} /mlpredict/{{id}}           ML价格预测（机器学习 v1.0）")
+    print(f"   {'GET':<8} /collect/{{id}}             手动采集价格快照")
+    print(f"   {'GET':<8} /collect/status             采集器状态")
     print(f"   {'GET':<8} /skin/{{id}}/trend          价格走势（近90天）")
     print(f"   {'GET':<8} /market/index              大盘指数状态")
     print(f"   {'GET':<8} /arbitrage/list             挂刀行情（含手续费）")
